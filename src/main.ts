@@ -1,16 +1,53 @@
+import './styles.css';
+import { mountCalibrationView } from './ui/calibrationView.ts';
+import { mountFieldTestView } from './ui/fieldTestView.ts';
+import { mountPdfView } from './ui/pdfView.ts';
 import { VisionClient } from './vision/client.ts';
 
 async function bootstrap(): Promise<void> {
-  const statusEl = document.getElementById('status');
   const vision = new VisionClient();
+
+  const calPanel = document.getElementById('panel-calibration')!;
+  const pdfPanel = document.getElementById('panel-pdfs')!;
+  const fieldPanel = document.getElementById('panel-field')!;
+
+  mountPdfView(pdfPanel);
+  const fieldHandle = mountFieldTestView(fieldPanel, vision);
+  mountCalibrationView(calPanel, vision, () => {
+    void fieldHandle.refreshProfiles();
+  });
+
+  // Tab navigation
+  const tabButtons = document.querySelectorAll<HTMLButtonElement>('nav.tabs button[data-tab]');
+  const panels: Record<string, HTMLElement> = {
+    calibration: calPanel,
+    pdfs: pdfPanel,
+    field: fieldPanel,
+  };
+
+  tabButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.tab!;
+      tabButtons.forEach((b) => b.classList.toggle('active', b === btn));
+      for (const [key, panel] of Object.entries(panels)) {
+        panel.classList.toggle('active', key === target);
+      }
+    });
+  });
+
+  const dot = document.getElementById('cv-dot');
+  const statusEl = document.getElementById('cv-status');
+
   try {
     const info = await vision.init('./opencv.js');
+    if (dot) dot.className = 'status-dot ready';
     if (statusEl) {
-      statusEl.textContent = `OpenCV Worker listo (${info.version}) · Subpixel: ${info.hasSubpix ? 'sí' : 'fallback'}`;
+      statusEl.textContent = `OpenCV listo · Subpixel ${info.hasSubpix ? 'ON' : 'OFF'} · ChArUco ${info.hasCharucoCalibration ? 'ON' : 'OFF'}`;
     }
   } catch (err) {
+    if (dot) dot.className = 'status-dot error';
     if (statusEl) {
-      statusEl.textContent = `Error cargando OpenCV: ${err instanceof Error ? err.message : String(err)}`;
+      statusEl.textContent = `Error OpenCV: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 }

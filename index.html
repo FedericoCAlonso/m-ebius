@@ -3,14 +3,35 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>Möbius v2 — Medición Fotogramétrica</title>
+    <title>Möbius v2 — Fotogrametría de Precisión</title>
     <link rel="icon" type="image/png" href="/icons/icon-192.png" />
   </head>
   <body>
-    <main id="app" style="font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; color: #e2e8f0; background: #0b0f19;">
-      <h1>Möbius v2</h1>
-      <p id="status">Inicializando OpenCV Web Worker…</p>
+    <header class="app-header">
+      <div class="brand">
+        <img src="/icons/icon-192.png" alt="" width="26" height="26" />
+        <span>Möbius</span>
+        <span class="version">v2 · Fase 2</span>
+      </div>
+
+      <nav class="tabs" role="tablist">
+        <button type="button" class="active" data-tab="calibration">Calibrar Cámara</button>
+        <button type="button" data-tab="pdfs">Imprimir PDFs</button>
+        <button type="button" data-tab="field">Prueba de Campo</button>
+      </nav>
+
+      <div class="status-pill" role="status" aria-live="polite">
+        <span class="status-dot" id="cv-dot"></span>
+        <span id="cv-status">Cargando OpenCV Worker…</span>
+      </div>
+    </header>
+
+    <main class="app-main">
+      <section id="panel-calibration" class="tab-panel active"></section>
+      <section id="panel-pdfs" class="tab-panel"></section>
+      <section id="panel-field" class="tab-panel"></section>
     </main>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

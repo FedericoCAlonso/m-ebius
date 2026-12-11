@@ -1,7 +1,10 @@
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+const base = process.env.VITE_BASE ?? '/';
+
 export default defineConfig({
+  base,
   plugins: [
     VitePWA({
       registerType: 'autoUpdate',
@@ -11,6 +14,8 @@ export default defineConfig({
         short_name: 'Möbius',
         description:
           'Medición 2D y 3D de alta precisión con cámara calibrada, ArUco opcional y refuerzo láser.',
+        start_url: base,
+        scope: base,
         theme_color: '#0f172a',
         background_color: '#0b0f19',
         display: 'standalone',

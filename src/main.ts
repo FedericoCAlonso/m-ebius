@@ -39,7 +39,9 @@ async function bootstrap(): Promise<void> {
   const statusEl = document.getElementById('cv-status');
 
   try {
-    const info = await vision.init('./opencv.js');
+    const baseUrl = new URL(import.meta.env.BASE_URL, window.location.origin);
+    const opencvUrl = new URL('opencv.js', baseUrl).href;
+    const info = await vision.init(opencvUrl);
     if (dot) dot.className = 'status-dot ready';
     if (statusEl) {
       statusEl.textContent = `OpenCV listo · Subpixel ${info.hasSubpix ? 'ON' : 'OFF'} · ChArUco ${info.hasCharucoCalibration ? 'ON' : 'OFF'}`;

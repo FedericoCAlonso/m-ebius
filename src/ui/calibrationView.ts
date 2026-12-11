@@ -1,3 +1,4 @@
+import { adaptCameraToImage } from '../core/camera/model.ts';
 import type { CameraModel, CameraProfile } from '../core/types.ts';
 import { CHARUCO_SPECS } from '../pdf/generator.ts';
 import {
@@ -130,19 +131,41 @@ export function mountCalibrationView(
   function getReferenceDimensions(): { width: number; height: number } | null {
     const valid = photos.filter((p) => p.corners.length >= 6);
     if (valid.length === 0) return null;
-    // Pick most common resolution among valid detections
+    // Normalize orientation key (W >= H) so portrait + landscape shots from the same sensor group together,
+    // preferring landscape (W >= H) as the canonical sensor frame.
     const counts = new Map<string, { w: number; h: number; n: number }>();
     for (const p of valid) {
-      const k = `${p.width}x${p.height}`;
+      const w = Math.max(p.width, p.height);
+      const h = Math.min(p.width, p.height);
+      const k = `${w}x${h}`;
       const prev = counts.get(k);
       if (prev) prev.n++;
-      else counts.set(k, { w: p.width, h: p.height, n: 1 });
+      else counts.set(k, { w, h, n: 1 });
     }
-    let best = { w: valid[0]!.width, h: valid[0]!.height, n: 0 };
+    let best = { w: Math.max(valid[0]!.width, valid[0]!.height), h: Math.min(valid[0]!.width, valid[0]!.height), n: 0 };
     for (const entry of counts.values()) {
       if (entry.n > best.n) best = entry;
     }
     return { width: best.w, height: best.h };
+  }
+
+  function isSameSensor(p: CapturedCalibrationPhoto, refDim: { width: number; height: number }): 'exact' | 'rotated' | 'mismatch' {
+    if (p.width === refDim.width && p.height === refDim.height) return 'exact';
+    if (p.width === refDim.height && p.height === refDim.width) return 'rotated';
+    return 'mismatch';
+  }
+
+  function getAlignedCorners(
+    p: CapturedCalibrationPhoto,
+    refDim: { width: number; height: number },
+  ): readonly CharucoCornerDetection[] {
+    if (isSameSensor(p, refDim) !== 'rotated') return p.corners;
+    // Rotate 90 deg CW: (x, y) in (p.width, p.height) -> (p.height - 1 - y, x) in (refDim.width, refDim.height)
+    return p.corners.map((c) => ({
+      id: c.id,
+      x: p.height - 1 - c.y,
+      y: c.x,
+    }));
   }
 
   function renderPhotosTable(): void {
@@ -156,14 +179,14 @@ export function mountCalibrationView(
     const usable = photos.filter(
       (p) =>
         p.corners.length >= 6 &&
-        (!refDim || (p.width === refDim.width && p.height === refDim.height)),
+        (!refDim || isSameSensor(p, refDim) !== 'mismatch'),
     );
     runBtn.disabled = isAnalyzingPhotos || usable.length < 4;
 
     photosTableEl.innerHTML = `
       <p class="muted" style="margin-top: 12px;">
         Fotos válidas para calibrar: <strong>${usable.length}</strong> de ${photos.length}
-        ${refDim ? ` · Resolución base: <span class="mono">${refDim.width}×${refDim.height}</span>` : ''}
+        ${refDim ? ` · Sensor base: <span class="mono">${refDim.width}×${refDim.height}</span>` : ''}
         ${usable.length < 10 ? ' (recomendado: al menos 10–15 fotos variadas)' : ''}
       </p>
       <table class="data-table">
@@ -179,13 +202,15 @@ export function mountCalibrationView(
         <tbody>
           ${photos
             .map((p) => {
-              const dimMismatch = refDim && (p.width !== refDim.width || p.height !== refDim.height);
+              const orient = refDim ? isSameSensor(p, refDim) : 'exact';
               const tooFew = p.corners.length < 6;
               let badge = `<span class="badge badge-high">OK</span>`;
-              if (dimMismatch) {
+              if (orient === 'mismatch') {
                 badge = `<span class="badge badge-low">Otra resolución</span>`;
               } else if (tooFew) {
                 badge = `<span class="badge badge-low">Pocas esquinas</span>`;
+              } else if (orient === 'rotated') {
+                badge = `<span class="badge badge-high">OK (rotada 90°)</span>`;
               } else if (p.corners.length < 12) {
                 badge = `<span class="badge badge-medium">Parcial</span>`;
               }
@@ -345,9 +370,9 @@ export function mountCalibrationView(
           corners: det.corners,
           markerCount: det.markerCount,
         });
-        // Keep only ONE ImageData in RAM (first valid photo) for undistortion preview,
+        // Keep only ONE ImageData in RAM (preferring landscape sensor orientation) for undistortion preview,
         // avoiding ~50 MB × 15 photos = 750 MB RAM pressure on phones.
-        if (det.corners.length >= 6 && !previewOriginal) {
+        if (det.corners.length >= 6 && (!previewOriginal || (decoded.width >= decoded.height && previewOriginal.width < previewOriginal.height))) {
           previewOriginal = decoded.imageData;
           previewOriginalPhotoId = photoId;
         }
@@ -370,11 +395,10 @@ export function mountCalibrationView(
     const refDim = getReferenceDimensions();
     if (!refDim) return;
     const usable = photos.filter(
-      (p) =>
-        p.corners.length >= 6 && p.width === refDim.width && p.height === refDim.height,
+      (p) => p.corners.length >= 6 && isSameSensor(p, refDim) !== 'mismatch',
     );
     if (usable.length < 4) {
-      showStatus('Necesitás al menos 4 fotos válidas con la misma resolución.', 'warn');
+      showStatus('Necesitás al menos 4 fotos válidas del mismo sensor.', 'warn');
       return;
     }
 
@@ -384,7 +408,7 @@ export function mountCalibrationView(
 
     try {
       const res = await vision.calibrateCamera(
-        usable.map((u) => ({ corners: u.corners })),
+        usable.map((u) => ({ corners: getAlignedCorners(u, refDim) })),
         refDim.width,
         refDim.height,
         {
@@ -435,15 +459,15 @@ export function mountCalibrationView(
         </div>
       `;
 
-      // Generate undistorted preview if we have a matching sample photo in memory
-      if (
-        previewOriginal &&
-        previewOriginal.width === refDim.width &&
-        previewOriginal.height === refDim.height &&
-        photos.some((p) => p.id === previewOriginalPhotoId)
-      ) {
+      // Generate undistorted preview if we have a sample photo in memory (adapting 90° rotation if needed)
+      if (previewOriginal && photos.some((p) => p.id === previewOriginalPhotoId)) {
         showStatus('Generando vista previa desdistorsionada…');
-        previewUndistorted = await vision.undistortImage(previewOriginal, res.camera);
+        const previewCam = adaptCameraToImage(
+          res.camera,
+          previewOriginal.width,
+          previewOriginal.height,
+        ).camera;
+        previewUndistorted = await vision.undistortImage(previewOriginal, previewCam);
         previewShowingUndistorted = true;
         renderPreviewCanvas();
       }

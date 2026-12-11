@@ -32,6 +32,7 @@ interface CvDetectorParameters extends Deletable {
   adaptiveThreshWinSizeMax: number;
   adaptiveThreshWinSizeStep: number;
   polygonalApproxAccuracyRate: number;
+  minDistanceToBorder: number;
   cornerRefinementMethod: number;
   cornerRefinementWinSize: number;
   cornerRefinementMaxIterations: number;
@@ -58,6 +59,7 @@ interface OpenCVRuntime {
   readonly CV_32FC3: number;
   readonly CV_64F: number;
   readonly COLOR_RGBA2GRAY: number;
+  readonly INTER_AREA?: number;
   readonly DICT_4X4_50?: number;
   readonly CORNER_REFINE_SUBPIX?: number;
   getBuildInformation(): string;
@@ -71,6 +73,8 @@ interface OpenCVRuntime {
   Mat: new () => CvMat;
   MatVector: new () => CvMatVector;
   cvtColor(src: CvMat, dst: CvMat, code: number): void;
+  resize(src: CvMat, dst: CvMat, dsize: unknown, fx: number, fy: number, interpolation: number): void;
+  equalizeHist(src: CvMat, dst: CvMat): void;
   getPredefinedDictionary(dictId: number): Deletable;
   aruco_DetectorParameters: new () => CvDetectorParameters;
   aruco_CharucoParameters: new () => Deletable;
@@ -209,14 +213,17 @@ async function loadOpenCV(opencvUrl: string): Promise<OpenCVRuntime> {
   return runtime;
 }
 
-function buildDetectorParams(cv: OpenCVRuntime): CvDetectorParameters {
+function buildDetectorParams(cv: OpenCVRuntime, imageMaxDim: number): CvDetectorParameters {
   const params = new cv.aruco_DetectorParameters();
-  params.minMarkerPerimeterRate = 0.008;
+  params.minMarkerPerimeterRate = 0.005;
   params.maxMarkerPerimeterRate = 4.0;
-  params.adaptiveThreshWinSizeMin = 3;
-  params.adaptiveThreshWinSizeMax = 23;
-  params.adaptiveThreshWinSizeStep = 10;
-  params.polygonalApproxAccuracyRate = 0.03;
+  params.adaptiveThreshWinSizeMin = 5;
+  // Scale max adaptive window for high-MP phone photos so large markers don't hollow out
+  params.adaptiveThreshWinSizeMax = imageMaxDim > 2200 ? 53 : 33;
+  params.adaptiveThreshWinSizeStep = 12;
+  // 0.05 handles curved marker edges near corners of wide-angle lenses
+  params.polygonalApproxAccuracyRate = 0.05;
+  params.minDistanceToBorder = 1;
 
   // Enable sub-pixel corner refinement (critical precision improvement over v1)
   params.cornerRefinementMethod = cv.CORNER_REFINE_SUBPIX ?? 1;
@@ -226,26 +233,17 @@ function buildDetectorParams(cv: OpenCVRuntime): CvDetectorParameters {
   return params;
 }
 
-function detectArucoMarkers(
+function runArucoOnGray(
   cv: OpenCVRuntime,
-  rgbaBuffer: ArrayBuffer,
-  width: number,
-  height: number,
+  gray: CvMat,
   dictId?: number,
 ): ArucoMarkerDetection[] {
   return withMats((scope) => {
-    const rgba = scope.track(
-      cv.matFromArray(height, width, cv.CV_8UC4, new Uint8ClampedArray(rgbaBuffer)),
-    );
-    const gray = scope.track(new cv.Mat());
     const corners = scope.track(new cv.MatVector());
     const ids = scope.track(new cv.Mat());
-
-    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
-
     const resolvedDict = dictId ?? cv.DICT_4X4_50 ?? 0;
     const dict = scope.track(cv.getPredefinedDictionary(resolvedDict));
-    const params = scope.track(buildDetectorParams(cv));
+    const params = scope.track(buildDetectorParams(cv, Math.max(gray.cols, gray.rows)));
     const refineParams = scope.track(new cv.aruco_RefineParameters(10, 3, true));
     const detector = scope.track(new cv.aruco_ArucoDetector(dict, params, refineParams));
 
@@ -273,18 +271,17 @@ function detectArucoMarkers(
         ],
       });
     }
-
     return markers;
   });
 }
 
-function detectCharucoBoard(
+function detectArucoMarkers(
   cv: OpenCVRuntime,
   rgbaBuffer: ArrayBuffer,
   width: number,
   height: number,
-  cfg: CharucoBoardConfig,
-): { corners: CharucoCornerDetection[]; markerCount: number } {
+  dictId?: number,
+): ArucoMarkerDetection[] {
   return withMats((scope) => {
     const rgba = scope.track(
       cv.matFromArray(height, width, cv.CV_8UC4, new Uint8ClampedArray(rgbaBuffer)),
@@ -292,6 +289,43 @@ function detectCharucoBoard(
     const gray = scope.track(new cv.Mat());
     cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
 
+    let best = runArucoOnGray(cv, gray, dictId);
+
+    // Multi-scale fallback for noisy/slightly blurred high-MP phone photos
+    const maxDim = Math.max(width, height);
+    if (best.length < 4 && maxDim > 1800) {
+      const scale = 1600 / maxDim;
+      const smallW = Math.round(width * scale);
+      const smallH = Math.round(height * scale);
+      const small = scope.track(new cv.Mat());
+      cv.resize(gray, small, new cv.Size(smallW, smallH), 0, 0, cv.INTER_AREA ?? 3);
+
+      const smallMarkers = runArucoOnGray(cv, small, dictId);
+      if (smallMarkers.length > best.length) {
+        const invX = width / smallW;
+        const invY = height / smallH;
+        best = smallMarkers.map((m) => ({
+          id: m.id,
+          corners: [
+            { x: m.corners[0].x * invX, y: m.corners[0].y * invY },
+            { x: m.corners[1].x * invX, y: m.corners[1].y * invY },
+            { x: m.corners[2].x * invX, y: m.corners[2].y * invY },
+            { x: m.corners[3].x * invX, y: m.corners[3].y * invY },
+          ],
+        }));
+      }
+    }
+
+    return best;
+  });
+}
+
+function runCharucoOnGray(
+  cv: OpenCVRuntime,
+  gray: CvMat,
+  cfg: CharucoBoardConfig,
+): { corners: CharucoCornerDetection[]; markerCount: number } {
+  return withMats((scope) => {
     const dict = scope.track(cv.getPredefinedDictionary(cv.DICT_4X4_50 ?? 0));
     const emptyIds = scope.track(new cv.Mat());
     const board = scope.track(
@@ -304,7 +338,7 @@ function detectCharucoBoard(
       ),
     );
     const chParams = scope.track(new cv.aruco_CharucoParameters());
-    const detParams = scope.track(buildDetectorParams(cv));
+    const detParams = scope.track(buildDetectorParams(cv, Math.max(gray.cols, gray.rows)));
     const refParams = scope.track(new cv.aruco_RefineParameters(10, 3, true));
     const detector = scope.track(
       new cv.aruco_CharucoDetector(board, chParams, detParams, refParams),
@@ -328,6 +362,77 @@ function detectCharucoBoard(
     }
 
     return { corners, markerCount: mIds.rows };
+  });
+}
+
+function detectCharucoBoard(
+  cv: OpenCVRuntime,
+  rgbaBuffer: ArrayBuffer,
+  width: number,
+  height: number,
+  cfg: CharucoBoardConfig,
+): { corners: CharucoCornerDetection[]; markerCount: number } {
+  return withMats((scope) => {
+    const rgba = scope.track(
+      cv.matFromArray(height, width, cv.CV_8UC4, new Uint8ClampedArray(rgbaBuffer)),
+    );
+    const gray = scope.track(new cv.Mat());
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+
+    // Pass 1: native resolution (highest sub-pixel accuracy)
+    let best = runCharucoOnGray(cv, gray, cfg);
+
+    // Pass 2: downscaled ~1600px fallback (handles phone grain, mild motion blur, huge close-up markers)
+    const maxDim = Math.max(width, height);
+    if (best.corners.length < 12 && maxDim > 1800) {
+      const scale = 1600 / maxDim;
+      const smallW = Math.round(width * scale);
+      const smallH = Math.round(height * scale);
+      const small = scope.track(new cv.Mat());
+      cv.resize(gray, small, new cv.Size(smallW, smallH), 0, 0, cv.INTER_AREA ?? 3);
+
+      const invX = width / smallW;
+      const invY = height / smallH;
+
+      const pass2 = runCharucoOnGray(cv, small, cfg);
+      if (pass2.corners.length > best.corners.length) {
+        best = {
+          markerCount: pass2.markerCount,
+          corners: pass2.corners.map((c) => ({
+            id: c.id,
+            x: c.x * invX,
+            y: c.y * invY,
+          })),
+        };
+      }
+
+      // Pass 3: histogram-equalized fallback (handles low contrast / backlit calibration shots)
+      if (best.corners.length < 8) {
+        const eq = scope.track(new cv.Mat());
+        cv.equalizeHist(small, eq);
+        const pass3 = runCharucoOnGray(cv, eq, cfg);
+        if (pass3.corners.length > best.corners.length) {
+          best = {
+            markerCount: pass3.markerCount,
+            corners: pass3.corners.map((c) => ({
+              id: c.id,
+              x: c.x * invX,
+              y: c.y * invY,
+            })),
+          };
+        }
+      }
+    } else if (best.corners.length < 8) {
+      // Histogram-equalized fallback for smaller images too
+      const eq = scope.track(new cv.Mat());
+      cv.equalizeHist(gray, eq);
+      const passEq = runCharucoOnGray(cv, eq, cfg);
+      if (passEq.corners.length > best.corners.length) {
+        best = passEq;
+      }
+    }
+
+    return best;
   });
 }
 

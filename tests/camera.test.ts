@@ -69,6 +69,23 @@ describe('Camera model (Brown-Conrady & profile adaptation)', () => {
     expect(res.aspectRatioWarning).not.toBeNull();
   });
 
+  it('returns null instead of folding distant out-of-FOV points back onto the image under strong radial distortion', () => {
+    const camOverfit: CameraModel = {
+      width: 4000,
+      height: 3000,
+      intrinsics: { fx: 2823, fy: 2819, cx: 2000, cy: 1500 },
+      distortion: { k1: 0.02, k2: 0.29, p1: 0, p2: 0, k3: -0.5 },
+    };
+    // Extreme off-axis point near horizon (xn = 4, yn = 2) that would fold back without FOV guard
+    expect(projectPoint(camOverfit, { x: 4000, y: 2000, z: 1000 })).toBeNull();
+    expect(projectPoint(camOverfit, { x: 2000, y: 1500, z: 500 })).toBeNull();
+    // Valid in-frame point still projects cleanly
+    const inFrame = projectPoint(camOverfit, { x: 200, y: -150, z: 1500 });
+    expect(inFrame).not.toBeNull();
+    expect(inFrame!.x).toBeGreaterThan(0);
+    expect(inFrame!.x).toBeLessThan(4000);
+  });
+
   it('MatScope frees all tracked objects in LIFO order even on exceptions', () => {
     const freed: string[] = [];
     expect(() =>

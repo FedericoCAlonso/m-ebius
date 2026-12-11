@@ -83,12 +83,31 @@ export function undistortNormalized(
 
 /**
  * Projects a 3D point in camera coordinates (mm) to image pixel coordinates (with distortion).
- * Returns null if the point is behind the camera (z <= 0).
+ * Returns null if the point is behind the camera or far outside the valid distortion FOV cone
+ * (preventing high-order radial polynomials from folding distant points back onto the image).
  */
 export function projectPoint(camera: CameraModel, p: Vec3): Point2D | null {
   if (p.z <= 1e-6) return null;
   const xn = p.x / p.z;
   const yn = p.y / p.z;
+
+  // Guard against polynomial radial distortion folding outside the camera FOV cone.
+  // Allow a generous 1.4x margin beyond the ideal sensor edge so slightly out-of-frame
+  // lines still clip smoothly at canvas edges without blowing up.
+  const maxXn = ((camera.width / 2) / camera.intrinsics.fx) * 1.45 + 0.15;
+  const maxYn = ((camera.height / 2) / camera.intrinsics.fy) * 1.45 + 0.15;
+  if (Math.abs(xn) > maxXn || Math.abs(yn) > maxYn) {
+    return null;
+  }
+
+  const r2 = xn * xn + yn * yn;
+  const { k1, k2, k3 } = camera.distortion;
+  const radial = 1 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+  // Also reject non-monotonic / inverted radial distortion regions
+  if (radial <= 0.25 || radial > 4.0) {
+    return null;
+  }
+
   const d = distortNormalized(camera.distortion, xn, yn);
   return {
     x: camera.intrinsics.fx * d.x + camera.intrinsics.cx,

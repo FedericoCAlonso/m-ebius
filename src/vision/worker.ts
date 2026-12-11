@@ -108,6 +108,7 @@ interface OpenCVRuntime {
     stdDeviationsIntrinsics: CvMat,
     stdDeviationsExtrinsics: CvMat,
     perViewErrors: CvMat,
+    flags?: number,
   ): number;
   undistort(
     src: CvMat,
@@ -379,6 +380,13 @@ function runCameraCalibration(
     const stdExt = scope.track(new cv.Mat());
     const perView = scope.track(new cv.Mat());
 
+    // Exact cv::calib3d bit flags (NOTE: in OpenCV.js 4.8 embind, cv.CALIB_FIX_K3 collides with
+    // cv::fisheye::CALIB_FIX_K3 = 64 instead of 0x0080 = 128, so we use the verified C++ bit values):
+    //   0x0002 = CALIB_FIX_ASPECT_RATIO (square CMOS pixels: fx === fy)
+    //   0x0008 = CALIB_ZERO_TANGENT_DIST (p1 = p2 = 0, prevents asymmetric corner skew)
+    //   0x0080 = CALIB_FIX_K3 (k3 = 0, prevents r^6 corner blow-up / overfitting)
+    const CALIB_FLAGS_STABLE = 0x0002 | 0x0008 | 0x0080;
+
     const rms = cv.calibrateCameraExtended(
       objVec,
       imgVec,
@@ -390,6 +398,7 @@ function runCameraCalibration(
       stdInt,
       stdExt,
       perView,
+      CALIB_FLAGS_STABLE,
     );
 
     const kData = K.data64F;

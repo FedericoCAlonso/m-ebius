@@ -4,7 +4,11 @@ import {
   plane2DToPixel,
 } from '../core/geometry/plane.ts';
 import { solvePlane } from '../core/geometry/solver.ts';
-import { groupMarkersIntoSheets } from '../core/geometry/templates.ts';
+import {
+  groupMarkersByMode,
+  orderRectangleCornersCW,
+  type DetectionPatternMode,
+} from '../core/geometry/templates.ts';
 import type {
   CameraModel,
   CameraProfile,
@@ -34,6 +38,7 @@ export interface FieldTestViewHandle {
 export function mountFieldTestView(
   container: HTMLElement,
   vision: VisionClient,
+  visionReady: Promise<void>,
 ): FieldTestViewHandle {
   let profiles: CameraProfile[] = [];
   let imageCanvasSource: HTMLCanvasElement | null = null;
@@ -43,6 +48,7 @@ export function mountFieldTestView(
 
   let activeAnchor: PlaneAnchor | null = null;
   let detectedSheets: DetectedSheet[] = [];
+  let selectedSheetIndices = new Set<number>();
   let rectCorners: Point2D[] = [];
   let laserConstraints: DistanceConstraint[] = [];
   let pendingLaserPt: Point2D | null = null;
@@ -73,10 +79,21 @@ export function mountFieldTestView(
             <label class="muted">Ancho (mm)<br/><input type="number" id="ft-rect-w" value="800" min="1" /></label>
             <label class="muted">Alto (mm)<br/><input type="number" id="ft-rect-h" value="1000" min="1" /></label>
           </div>
+          <label class="muted" style="display: block; margin-bottom: 8px;">
+            Patrón ArUco impreso:
+            <select id="ft-pattern-mode" style="width: 100%; margin-top: 4px;">
+              <option value="auto">Auto (ChArUco A4 o Hojas v2)</option>
+              <option value="sheets_v2">Hoja ArUco v2 (A5 / A4 / A3)</option>
+              <option value="charuco_a4">Tablero ChArUco A4 (5×7, 34 mm)</option>
+              <option value="charuco_a3">Tablero ChArUco A3 (5×7, 50 mm)</option>
+              <option value="sheets_v1">Hoja ArUco v1 legacy (A5 110×170 / A4 170×260)</option>
+            </select>
+          </label>
           <div class="row" style="margin-bottom: 10px;">
             <button class="btn" id="ft-btn-rect" type="button" disabled style="flex: 1;">Rectángulo W×H (4 clics)</button>
             <button class="btn" id="ft-btn-aruco" type="button" disabled style="flex: 1;">Detectar ArUco</button>
           </div>
+          <div id="ft-sheets-selector"></div>
           <hr style="border: 0; border-top: 1px solid var(--border); margin: 12px 0;" />
           <h3>3. Refuerzo con Láser (opcional)</h3>
           <div class="row">
@@ -113,6 +130,8 @@ export function mountFieldTestView(
   const camAlertEl = container.querySelector<HTMLDivElement>('#ft-cam-alert')!;
   const rectWInput = container.querySelector<HTMLInputElement>('#ft-rect-w')!;
   const rectHInput = container.querySelector<HTMLInputElement>('#ft-rect-h')!;
+  const patternModeSelect = container.querySelector<HTMLSelectElement>('#ft-pattern-mode')!;
+  const sheetsSelectorEl = container.querySelector<HTMLDivElement>('#ft-sheets-selector')!;
   const btnRect = container.querySelector<HTMLButtonElement>('#ft-btn-rect')!;
   const btnAruco = container.querySelector<HTMLButtonElement>('#ft-btn-aruco')!;
   const laserMmInput = container.querySelector<HTMLInputElement>('#ft-laser-mm')!;
@@ -284,51 +303,96 @@ export function mountFieldTestView(
 
     const scaleStroke = Math.max(1, canvas.width / 1200);
 
-    // Draw metric grid on solved plane
+    // Draw metric grid on solved plane (adaptive range around anchor, strictly clipped to canvas)
     if (solution && adaptedCamera) {
+      let minX = -300, maxX = 900, minY = -300, maxY = 900, step = 100;
+      if (activeAnchor?.type === 'known_rectangle') {
+        const pad = Math.max(200, Math.round(Math.max(activeAnchor.widthMm, activeAnchor.heightMm) * 0.25));
+        minX = -pad;
+        maxX = activeAnchor.widthMm + pad;
+        minY = -pad;
+        maxY = activeAnchor.heightMm + pad;
+        step = Math.max(50, Math.round(Math.max(activeAnchor.widthMm, activeAnchor.heightMm) / 10 / 50) * 50);
+      } else if (activeAnchor?.type === 'aruco_sheets' && activeAnchor.sheets.length > 0) {
+        const s0 = activeAnchor.sheets[0]!.template;
+        minX = -400;
+        maxX = s0.pageWidthMm + 600;
+        minY = -400;
+        maxY = s0.pageHeightMm + 600;
+        step = 100;
+      }
+
+      const maxSegLenPx = Math.max(canvas.width, canvas.height) * 0.6;
+      const inBounds = (p: Point2D): boolean =>
+        p.x >= -canvas.width * 0.5 &&
+        p.x <= canvas.width * 1.5 &&
+        p.y >= -canvas.height * 0.5 &&
+        p.y <= canvas.height * 1.5;
+
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
       ctx.lineWidth = 1.2 * scaleStroke;
-      const step = 100;
-      const minC = -800;
-      const maxC = 2000;
       ctx.beginPath();
-      for (let x = minC; x <= maxC; x += step) {
+      for (let x = minX; x <= maxX; x += step) {
         let prev: Point2D | null = null;
-        for (let y = minC; y <= maxC; y += step) {
+        for (let y = minY; y <= maxY; y += step) {
           const p = plane2DToPixel(adaptedCamera, solution.plane, { x, y });
-          if (p && prev) {
+          const valid = p !== null && inBounds(p);
+          if (valid && prev && Math.hypot(p.x - prev.x, p.y - prev.y) < maxSegLenPx) {
             ctx.moveTo(prev.x, prev.y);
             ctx.lineTo(p.x, p.y);
           }
-          prev = p;
+          prev = valid ? p : null;
         }
       }
-      for (let y = minC; y <= maxC; y += step) {
+      for (let y = minY; y <= maxY; y += step) {
         let prev: Point2D | null = null;
-        for (let x = minC; x <= maxC; x += step) {
+        for (let x = minX; x <= maxX; x += step) {
           const p = plane2DToPixel(adaptedCamera, solution.plane, { x, y });
-          if (p && prev) {
+          const valid = p !== null && inBounds(p);
+          if (valid && prev && Math.hypot(p.x - prev.x, p.y - prev.y) < maxSegLenPx) {
             ctx.moveTo(prev.x, prev.y);
             ctx.lineTo(p.x, p.y);
           }
-          prev = p;
+          prev = valid ? p : null;
         }
       }
       ctx.stroke();
-    }
 
-    // Draw detected ArUco markers
-    for (const sheet of detectedSheets) {
-      for (const m of sheet.detections) {
+      // Local plane axes (X = red, Y = green, 100 mm) at plane origin
+      const oPx = plane2DToPixel(adaptedCamera, solution.plane, { x: 0, y: 0 });
+      const xPx = plane2DToPixel(adaptedCamera, solution.plane, { x: 100, y: 0 });
+      const yPx = plane2DToPixel(adaptedCamera, solution.plane, { x: 0, y: 100 });
+      if (oPx && xPx && inBounds(oPx) && inBounds(xPx)) {
+        ctx.strokeStyle = '#f87171';
+        ctx.lineWidth = 2.5 * scaleStroke;
+        ctx.beginPath();
+        ctx.moveTo(oPx.x, oPx.y);
+        ctx.lineTo(xPx.x, xPx.y);
+        ctx.stroke();
+      }
+      if (oPx && yPx && inBounds(oPx) && inBounds(yPx)) {
         ctx.strokeStyle = '#34d399';
         ctx.lineWidth = 2.5 * scaleStroke;
+        ctx.beginPath();
+        ctx.moveTo(oPx.x, oPx.y);
+        ctx.lineTo(yPx.x, yPx.y);
+        ctx.stroke();
+      }
+    }
+
+    // Draw detected ArUco markers (selected = green, unselected = dim gray)
+    detectedSheets.forEach((sheet, sIdx) => {
+      const isSelected = selectedSheetIndices.has(sIdx);
+      for (const m of sheet.detections) {
+        ctx.strokeStyle = isSelected ? '#34d399' : 'rgba(148, 163, 184, 0.45)';
+        ctx.lineWidth = (isSelected ? 2.5 : 1.5) * scaleStroke;
         ctx.beginPath();
         ctx.moveTo(m.corners[0].x, m.corners[0].y);
         for (let k = 1; k < 4; k++) ctx.lineTo(m.corners[k]!.x, m.corners[k]!.y);
         ctx.closePath();
         ctx.stroke();
       }
-    }
+    });
 
     // Draw rectangle corners
     if (rectCorners.length > 0) {
@@ -481,11 +545,18 @@ export function mountFieldTestView(
         setHint(`Esquina ${rectCorners.length}/4 marcada. Hacé clic en ${labels[rectCorners.length]}.`);
         redraw();
       } else {
+        const ordered = orderRectangleCornersCW([
+          rectCorners[0]!,
+          rectCorners[1]!,
+          rectCorners[2]!,
+          rectCorners[3]!,
+        ]);
+        rectCorners = [...ordered];
         const wMm = Number(rectWInput.value);
         const hMm = Number(rectHInput.value);
         activeAnchor = {
           type: 'known_rectangle',
-          cornersPx: [rectCorners[0]!, rectCorners[1]!, rectCorners[2]!, rectCorners[3]!],
+          cornersPx: ordered,
           widthMm: wMm,
           heightMm: hMm,
         };
@@ -565,6 +636,8 @@ export function mountFieldTestView(
 
     activeAnchor = null;
     detectedSheets = [];
+    selectedSheetIndices = new Set();
+    sheetsSelectorEl.innerHTML = '';
     rectCorners = [];
     laserConstraints = [];
     pendingLaserPt = null;
@@ -588,6 +661,44 @@ export function mountFieldTestView(
 
   profileSelect.addEventListener('change', updateAdaptedCamera);
 
+  function renderSheetsSelector(): void {
+    if (detectedSheets.length === 0) {
+      sheetsSelectorEl.innerHTML = '';
+      return;
+    }
+    sheetsSelectorEl.innerHTML = `
+      <div class="muted" style="font-size: 12px; margin-bottom: 6px;">
+        Hojas/placas detectadas (tildá solo las que estén en el <strong>mismo plano</strong>):
+      </div>
+      ${detectedSheets
+        .map((s, idx) => {
+          const checked = selectedSheetIndices.has(idx) ? 'checked' : '';
+          return `
+            <label style="display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 4px; cursor: pointer;">
+              <input type="checkbox" data-sheet-idx="${idx}" ${checked} />
+              <span><strong>${escapeHtml(s.template.name)}</strong> (${s.detections.length} marcadores · ${s.detections.length * 4} esquinas)</span>
+            </label>
+          `;
+        })
+        .join('')}
+    `;
+    sheetsSelectorEl.querySelectorAll<HTMLInputElement>('[data-sheet-idx]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const idx = Number(cb.dataset.sheetIdx);
+        if (cb.checked) selectedSheetIndices.add(idx);
+        else selectedSheetIndices.delete(idx);
+
+        const chosen = detectedSheets.filter((_, i) => selectedSheetIndices.has(i));
+        if (chosen.length === 0) {
+          activeAnchor = null;
+        } else {
+          activeAnchor = { type: 'aruco_sheets', sheets: chosen };
+        }
+        recomputePlane();
+      });
+    });
+  }
+
   btnRect.addEventListener('click', () => {
     if (!adaptedCamera) {
       setHint('Primero seleccioná un perfil de cámara calibrado.');
@@ -595,8 +706,10 @@ export function mountFieldTestView(
     }
     rectCorners = [];
     detectedSheets = [];
+    selectedSheetIndices = new Set();
+    sheetsSelectorEl.innerHTML = '';
     tool = 'rect_corners';
-    setHint('Marcá las 4 esquinas del rectángulo en orden horario: Sup-Izq → Sup-Der → Inf-Der → Inf-Izq.');
+    setHint('Marcá las 4 esquinas del rectángulo (se ordenan automáticamente en sentido horario).');
     redraw();
   });
 
@@ -608,18 +721,27 @@ export function mountFieldTestView(
     btnAruco.disabled = true;
     setHint('Detectando marcadores ArUco (sub-píxel) en Web Worker…');
     try {
+      await visionReady;
       const markers = await vision.detectAruco(imageData);
-      const sheets = groupMarkersIntoSheets(markers);
+      const mode = patternModeSelect.value as DetectionPatternMode;
+      const sheets = groupMarkersByMode(markers, mode);
       if (sheets.length === 0) {
-        setHint(`Se detectaron ${markers.length} marcadores pero ninguna hoja completa (mín. 3 marcadores del mismo tamaño).`);
+        const idsFound = markers.map((m) => m.id).sort((a, b) => a - b).join(', ');
+        setHint(
+          `Se detectaron ${markers.length} marcadores (IDs: ${idsFound || 'ninguno'}) pero no formaron un patrón "${patternModeSelect.selectedOptions[0]?.text ?? mode}". Probá cambiar "Patrón ArUco impreso".`,
+        );
         return;
       }
       detectedSheets = sheets;
+      // Select ONLY the first detected sheet by default so sheets on different planes (e.g. floor + wall)
+      // are never blindly merged into a single plane. User can check additional coplanar sheets.
+      selectedSheetIndices = new Set([0]);
       rectCorners = [];
-      activeAnchor = { type: 'aruco_sheets', sheets };
+      activeAnchor = { type: 'aruco_sheets', sheets: [sheets[0]!] };
+      renderSheetsSelector();
       tool = 'measure';
       setHint(
-        `${sheets.length} hoja(s) detectada(s) (${sheets.reduce((a, s) => a + s.detections.length * 4, 0)} esquinas sub-píxel). Ya podés medir o reforzar con láser.`,
+        `${sheets.length} placa(s) detectada(s) (${sheets[0]!.template.name}: ${sheets[0]!.detections.length * 4} esquinas sub-píxel). Ya podés medir o reforzar con láser.`,
       );
       recomputePlane();
     } catch (err) {

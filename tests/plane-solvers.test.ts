@@ -20,8 +20,11 @@ import {
 import { rodrigues } from '../src/core/geometry/pose.ts';
 import { solvePlane } from '../src/core/geometry/solver.ts';
 import {
+  CHARUCO_SHEET_TEMPLATES,
   getMarkerCornersMm,
+  groupMarkersByMode,
   groupMarkersIntoSheets,
+  orderRectangleCornersCW,
   SHEET_TEMPLATES,
 } from '../src/core/geometry/templates.ts';
 import type {
@@ -459,5 +462,42 @@ describe('Scenario 6: ArUco templates safety margins & sheet grouping', () => {
     const grouped = groupMarkersIntoSheets(allMarkers);
     expect(grouped).toHaveLength(2);
     expect(grouped.map((g) => g.template.name).sort()).toEqual(['A4', 'A5']);
+  });
+
+  it('auto-detects ChArUco A4 board (IDs 0..16) as a single 68-corner plane instead of 3 mismatched sheets', () => {
+    const wall = makeSyntheticPlane(15, -8, 2, vec3(-120, -150, 900));
+    const charucoSheet = projectSheetOnPlane(
+      MAIN_CAMERA_1X,
+      wall,
+      CHARUCO_SHEET_TEMPLATES.A4,
+      0,
+      0,
+      0,
+    );
+    const grouped = groupMarkersByMode(charucoSheet.detections, 'auto');
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0]!.template.name).toBe('ChArUco A4');
+    expect(grouped[0]!.detections).toHaveLength(17);
+
+    const sol = solvePlane(MAIN_CAMERA_1X, { type: 'aruco_sheets', sheets: grouped });
+    expect(sol.diagnostics.reprojRmsePx!).toBeLessThan(1e-5);
+    const p1 = projectPoint(MAIN_CAMERA_1X, plane2DTo3D(wall, { x: 0, y: 0 }))!;
+    const p2 = projectPoint(MAIN_CAMERA_1X, plane2DTo3D(wall, { x: 300, y: 400 }))!;
+    const meas = measureDistanceOnPlane(MAIN_CAMERA_1X, sol.plane, p1, p2)!;
+    expect(Math.abs(meas.distMm - 500)).toBeLessThan(1e-2);
+  });
+
+  it('orders rectangle corners clicked in Z-order into clockwise [TL, TR, BR, BL]', () => {
+    const zOrder = [
+      { x: 100, y: 100 }, // TL
+      { x: 500, y: 110 }, // TR
+      { x: 90, y: 600 },  // BL (clicked 3rd!)
+      { x: 510, y: 590 }, // BR (clicked 4th!)
+    ] as const;
+    const ordered = orderRectangleCornersCW(zOrder);
+    expect(ordered[0]).toEqual({ x: 100, y: 100 }); // TL
+    expect(ordered[1]).toEqual({ x: 500, y: 110 }); // TR
+    expect(ordered[2]).toEqual({ x: 510, y: 590 }); // BR
+    expect(ordered[3]).toEqual({ x: 90, y: 600 });  // BL
   });
 });

@@ -34,7 +34,7 @@ async function bootstrap(): Promise<void> {
   const fieldPanel = document.getElementById('panel-field')!;
 
   mountPdfView(pdfPanel);
-  const fieldHandle = mountFieldTestView(fieldPanel, vision);
+  const fieldHandle = mountFieldTestView(fieldPanel, vision, visionReady);
   mountCalibrationView(calPanel, vision, visionReady, () => {
     void fieldHandle.refreshProfiles();
   });

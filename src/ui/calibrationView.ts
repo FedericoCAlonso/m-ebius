@@ -18,7 +18,6 @@ interface CapturedCalibrationPhoto {
   readonly height: number;
   readonly corners: readonly CharucoCornerDetection[];
   readonly markerCount: number;
-  readonly imageData: ImageData;
   readonly errorPx?: number;
 }
 
@@ -29,6 +28,7 @@ export interface CalibrationViewHandle {
 export function mountCalibrationView(
   container: HTMLElement,
   vision: VisionClient,
+  visionReady: Promise<void>,
   onProfilesChanged: () => void,
 ): CalibrationViewHandle {
   let photos: CapturedCalibrationPhoto[] = [];
@@ -41,7 +41,9 @@ export function mountCalibrationView(
   } | null = null;
   let previewShowingUndistorted = true;
   let previewOriginal: ImageData | null = null;
+  let previewOriginalPhotoId: number | null = null;
   let previewUndistorted: ImageData | null = null;
+  let isAnalyzingPhotos = false;
 
   container.innerHTML = `
     <div class="card">
@@ -156,7 +158,7 @@ export function mountCalibrationView(
         p.corners.length >= 6 &&
         (!refDim || (p.width === refDim.width && p.height === refDim.height)),
     );
-    runBtn.disabled = usable.length < 4;
+    runBtn.disabled = isAnalyzingPhotos || usable.length < 4;
 
     photosTableEl.innerHTML = `
       <p class="muted" style="margin-top: 12px;">
@@ -301,6 +303,9 @@ export function mountCalibrationView(
   clearBtn.addEventListener('click', () => {
     photos = [];
     lastResult = null;
+    previewOriginal = null;
+    previewOriginalPhotoId = null;
+    previewUndistorted = null;
     resultCard.style.display = 'none';
     statusEl.style.display = 'none';
     renderPhotosTable();
@@ -312,10 +317,14 @@ export function mountCalibrationView(
     if (files.length === 0) return;
 
     const spec = CHARUCO_SPECS[boardSelect.value as 'A4' | 'A3'];
+    isAnalyzingPhotos = true;
     addPhotosBtn.disabled = true;
     runBtn.disabled = true;
 
     try {
+      showStatus('Esperando inicialización de OpenCV Worker…');
+      await visionReady;
+
       for (let i = 0; i < files.length; i++) {
         const file = files[i]!;
         showStatus(`Analizando foto ${i + 1} de ${files.length}: ${file.name}…`);
@@ -327,15 +336,21 @@ export function mountCalibrationView(
           squareLengthMm: spec.squareLengthMm,
           markerLengthMm: spec.markerLengthMm,
         });
+        const photoId = nextPhotoId++;
         photos.push({
-          id: nextPhotoId++,
+          id: photoId,
           filename: file.name,
           width: decoded.width,
           height: decoded.height,
           corners: det.corners,
           markerCount: det.markerCount,
-          imageData: decoded.imageData,
         });
+        // Keep only ONE ImageData in RAM (first valid photo) for undistortion preview,
+        // avoiding ~50 MB × 15 photos = 750 MB RAM pressure on phones.
+        if (det.corners.length >= 6 && !previewOriginal) {
+          previewOriginal = decoded.imageData;
+          previewOriginalPhotoId = photoId;
+        }
         renderPhotosTable();
       }
       showStatus(`Se procesaron ${files.length} foto(s). Revisá la tabla y presioná "Calcular Calibración".`, 'ok');
@@ -345,6 +360,7 @@ export function mountCalibrationView(
         'error',
       );
     } finally {
+      isAnalyzingPhotos = false;
       addPhotosBtn.disabled = false;
       renderPhotosTable();
     }
@@ -419,12 +435,18 @@ export function mountCalibrationView(
         </div>
       `;
 
-      // Generate undistorted preview of the first usable photo
-      previewOriginal = usable[0]!.imageData;
-      showStatus('Generando vista previa desdistorsionada…');
-      previewUndistorted = await vision.undistortImage(previewOriginal, res.camera);
-      previewShowingUndistorted = true;
-      renderPreviewCanvas();
+      // Generate undistorted preview if we have a matching sample photo in memory
+      if (
+        previewOriginal &&
+        previewOriginal.width === refDim.width &&
+        previewOriginal.height === refDim.height &&
+        photos.some((p) => p.id === previewOriginalPhotoId)
+      ) {
+        showStatus('Generando vista previa desdistorsionada…');
+        previewUndistorted = await vision.undistortImage(previewOriginal, res.camera);
+        previewShowingUndistorted = true;
+        renderPreviewCanvas();
+      }
 
       resultCard.style.display = 'block';
       showStatus('Calibración completada. Verificá que las líneas del tablero se vean rectas y guardá tu perfil.', 'ok');

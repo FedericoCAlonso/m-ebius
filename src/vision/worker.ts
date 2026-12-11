@@ -139,19 +139,26 @@ async function loadOpenCV(opencvUrl: string): Promise<OpenCVRuntime> {
     const finish = (mod: OpenCVRuntime) => {
       if (settled) return;
       settled = true;
+      // CRITICAL: OpenCV.js Emscripten builds attach a `.then` method directly onto `cv`.
+      // Resolving a native JS Promise with a thenable that resolves to itself hangs forever!
+      // Strip `.then` before resolving the outer Promise.
+      try {
+        delete (mod as unknown as { then?: unknown }).then;
+      } catch {
+        // Ignore non-configurable property if any
+      }
       resolve(mod);
     };
 
     scopeSelf.Module = {
       onRuntimeInitialized(this: OpenCVRuntime) {
-        // In Emscripten UMD builds, `this` inside onRuntimeInitialized is the ready cv runtime
         if (this && typeof this.Mat === 'function') {
           finish(this);
           return;
         }
         const mod = scopeSelf.cv;
-        if (mod && !(mod instanceof Promise) && typeof mod.Mat === 'function') {
-          finish(mod);
+        if (mod && typeof (mod as OpenCVRuntime).Mat === 'function') {
+          finish(mod as OpenCVRuntime);
         }
       },
       onAbort(what: unknown) {
@@ -174,15 +181,26 @@ async function loadOpenCV(opencvUrl: string): Promise<OpenCVRuntime> {
     }
 
     const maybeCv = scopeSelf.cv;
-    if (maybeCv instanceof Promise) {
-      maybeCv.then(finish, (e) => {
-        if (!settled) {
-          settled = true;
-          reject(e instanceof Error ? e : new Error(String(e)));
-        }
-      });
-    } else if (maybeCv && typeof maybeCv.Mat === 'function') {
-      finish(maybeCv);
+    if (maybeCv && typeof (maybeCv as OpenCVRuntime).Mat === 'function') {
+      finish(maybeCv as OpenCVRuntime);
+    } else if (
+      maybeCv &&
+      typeof (maybeCv as unknown as { then?: unknown }).then === 'function'
+    ) {
+      // Fallback for MODULARIZE Promise builds where onRuntimeInitialized may not fire
+      (maybeCv as Promise<OpenCVRuntime>).then(
+        (resolved) => {
+          if (resolved && typeof resolved.Mat === 'function') {
+            finish(resolved);
+          }
+        },
+        (e) => {
+          if (!settled) {
+            settled = true;
+            reject(e instanceof Error ? e : new Error(String(e)));
+          }
+        },
+      );
     }
   });
 
